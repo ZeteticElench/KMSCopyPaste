@@ -3,6 +3,8 @@ Envelope encryption using AWS Encryption SDK for large data.
 
 This module provides envelope encryption capabilities using the AWS Encryption SDK,
 which wraps data encryption keys (DEKs) with AWS KMS customer master keys (CMKs).
+
+Updated for AWS Encryption SDK v4.x which uses keyrings instead of master key providers.
 """
 
 import base64
@@ -11,10 +13,7 @@ import logging
 import struct
 from typing import Optional
 
-import aws_encryption_sdk
-from aws_encryption_sdk import CommitmentPolicy
-from aws_encryption_sdk.identifiers import Algorithm
-from aws_encryption_sdk.key_providers.kms import KMSMasterKeyProvider
+import boto3
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .credential_manager import AWSCredentials, KMSConfig
@@ -24,6 +23,21 @@ logger = logging.getLogger(__name__)
 
 # Magic bytes to identify envelope encrypted data
 ENVELOPE_MAGIC = b"KMSCPE01"  # KMS Copy Paste Envelope v01
+
+# Flag to track if MPL is available
+_MPL_AVAILABLE = None
+
+
+def _check_mpl_available() -> bool:
+    """Check if the AWS Cryptographic Material Providers Library is available."""
+    global _MPL_AVAILABLE
+    if _MPL_AVAILABLE is None:
+        try:
+            import aws_cryptographic_material_providers  # noqa: F401
+            _MPL_AVAILABLE = True
+        except ImportError:
+            _MPL_AVAILABLE = False
+    return _MPL_AVAILABLE
 
 
 class EnvelopeEncryptionError(Exception):
@@ -35,9 +49,12 @@ class EnvelopeEncryption:
     """
     Envelope encryption handler using AWS Encryption SDK.
 
-    For symmetric KMS keys, uses the AWS Encryption SDK directly.
+    For symmetric KMS keys, uses the AWS Encryption SDK with keyrings (v4.x API).
     For asymmetric keys, implements a custom envelope encryption scheme
     since the SDK doesn't support asymmetric keys directly.
+
+    If the MPL library is not installed, falls back to custom envelope encryption
+    for all key types.
     """
 
     def __init__(self, credentials: AWSCredentials, config: KMSConfig):
@@ -52,12 +69,11 @@ class EnvelopeEncryption:
         self.config = config
         self.kms_client = KMSClient(credentials, config)
         self._encryption_client = None
-        self._key_provider = None
+        self._keyring = None
+        self._boto_client = None
 
     def _get_boto_session(self):
         """Create a boto3 session with stored credentials."""
-        import boto3
-
         session_kwargs = {
             "aws_access_key_id": self.credentials.access_key_id,
             "aws_secret_access_key": self.credentials.secret_access_key,
@@ -69,29 +85,74 @@ class EnvelopeEncryption:
 
         return boto3.Session(**session_kwargs)
 
-    def _get_key_provider(self) -> KMSMasterKeyProvider:
-        """Get or create the KMS master key provider."""
-        if self._key_provider is None:
+    def _get_boto_kms_client(self):
+        """Get or create a boto3 KMS client."""
+        if self._boto_client is None:
             session = self._get_boto_session()
-            self._key_provider = KMSMasterKeyProvider(
-                key_ids=[self.config.key_id],
-                botocore_session=session._session,
-            )
-        return self._key_provider
+            self._boto_client = session.client("kms")
+        return self._boto_client
+
+    def _get_keyring(self):
+        """Get or create the KMS keyring using the Material Providers Library."""
+        if self._keyring is None:
+            try:
+                from aws_cryptographic_material_providers.mpl import (
+                    AwsCryptographicMaterialProviders,
+                )
+                from aws_cryptographic_material_providers.mpl.config import (
+                    MaterialProvidersConfig,
+                )
+                from aws_cryptographic_material_providers.mpl.models import (
+                    CreateAwsKmsKeyringInput,
+                )
+
+                # Create material providers
+                mat_prov = AwsCryptographicMaterialProviders(
+                    config=MaterialProvidersConfig()
+                )
+
+                # Create KMS keyring
+                keyring_input = CreateAwsKmsKeyringInput(
+                    kms_key_id=self.config.key_id,
+                    kms_client=self._get_boto_kms_client(),
+                )
+                self._keyring = mat_prov.create_aws_kms_keyring(input=keyring_input)
+
+            except ImportError as e:
+                raise EnvelopeEncryptionError(
+                    f"AWS Cryptographic Material Providers Library required for SDK encryption. "
+                    f"Install with: pip install aws-cryptographic-material-providers\n"
+                    f"Error: {e}"
+                )
+
+        return self._keyring
 
     def _get_encryption_client(self):
         """Get or create the AWS Encryption SDK client."""
         if self._encryption_client is None:
+            import aws_encryption_sdk
+            from aws_encryption_sdk import CommitmentPolicy
+
             self._encryption_client = aws_encryption_sdk.EncryptionSDKClient(
                 commitment_policy=CommitmentPolicy.REQUIRE_ENCRYPT_REQUIRE_DECRYPT
             )
         return self._encryption_client
 
-    def encrypt_symmetric(self, plaintext: bytes, context: Optional[dict] = None) -> bytes:
+    def _use_sdk_encryption(self) -> bool:
         """
-        Encrypt data using envelope encryption with a symmetric KMS key.
+        Determine if we should use SDK-based encryption.
 
-        Uses the AWS Encryption SDK for proper envelope encryption.
+        Returns True if:
+        - Key is symmetric (SDK doesn't support asymmetric)
+        - MPL library is available
+        """
+        if not self.kms_client.is_symmetric_key():
+            return False
+        return _check_mpl_available()
+
+    def encrypt_with_sdk(self, plaintext: bytes, context: Optional[dict] = None) -> bytes:
+        """
+        Encrypt data using AWS Encryption SDK with keyrings.
 
         Args:
             plaintext: Data to encrypt
@@ -102,11 +163,11 @@ class EnvelopeEncryption:
         """
         try:
             client = self._get_encryption_client()
-            key_provider = self._get_key_provider()
+            keyring = self._get_keyring()
 
             ciphertext, header = client.encrypt(
                 source=plaintext,
-                key_provider=key_provider,
+                keyring=keyring,
                 encryption_context=context or {},
             )
 
@@ -114,11 +175,11 @@ class EnvelopeEncryption:
             return ENVELOPE_MAGIC + ciphertext
 
         except Exception as e:
-            raise EnvelopeEncryptionError(f"Envelope encryption failed: {e}")
+            raise EnvelopeEncryptionError(f"SDK envelope encryption failed: {e}")
 
-    def decrypt_symmetric(self, ciphertext: bytes) -> bytes:
+    def decrypt_with_sdk(self, ciphertext: bytes) -> bytes:
         """
-        Decrypt envelope encrypted data with a symmetric KMS key.
+        Decrypt envelope encrypted data using AWS Encryption SDK.
 
         Args:
             ciphertext: Envelope encrypted data (with magic header)
@@ -134,11 +195,11 @@ class EnvelopeEncryption:
             ciphertext = ciphertext[len(ENVELOPE_MAGIC):]
 
             client = self._get_encryption_client()
-            key_provider = self._get_key_provider()
+            keyring = self._get_keyring()
 
             plaintext, header = client.decrypt(
                 source=ciphertext,
-                key_provider=key_provider,
+                keyring=keyring,
             )
 
             return plaintext
@@ -146,18 +207,49 @@ class EnvelopeEncryption:
         except EnvelopeEncryptionError:
             raise
         except Exception as e:
-            raise EnvelopeEncryptionError(f"Envelope decryption failed: {e}")
+            raise EnvelopeEncryptionError(f"SDK envelope decryption failed: {e}")
 
-    def encrypt_asymmetric(self, plaintext: bytes, context: Optional[dict] = None) -> bytes:
+    def encrypt_symmetric(self, plaintext: bytes, context: Optional[dict] = None) -> bytes:
         """
-        Encrypt data using envelope encryption with an asymmetric KMS key.
+        Encrypt data using envelope encryption with a symmetric KMS key.
 
-        Since AWS Encryption SDK doesn't support asymmetric keys directly,
-        we implement a custom envelope encryption scheme:
-        1. Generate a random AES-256 data key
-        2. Encrypt the data with AES-GCM using the data key
-        3. Encrypt the data key with the asymmetric KMS key
-        4. Package everything together
+        Uses AWS Encryption SDK if MPL is available, otherwise falls back
+        to custom envelope encryption.
+
+        Args:
+            plaintext: Data to encrypt
+            context: Optional encryption context
+
+        Returns:
+            Envelope encrypted ciphertext with magic header
+        """
+        if _check_mpl_available():
+            return self.encrypt_with_sdk(plaintext, context)
+        else:
+            # Fall back to custom envelope encryption
+            return self.encrypt_custom(plaintext, context)
+
+    def decrypt_symmetric(self, ciphertext: bytes) -> bytes:
+        """
+        Decrypt envelope encrypted data with a symmetric KMS key.
+
+        Args:
+            ciphertext: Envelope encrypted data (with magic header)
+
+        Returns:
+            Decrypted plaintext
+        """
+        if _check_mpl_available():
+            return self.decrypt_with_sdk(ciphertext)
+        else:
+            return self.decrypt_custom(ciphertext)
+
+    def encrypt_custom(self, plaintext: bytes, context: Optional[dict] = None) -> bytes:
+        """
+        Custom envelope encryption using KMS GenerateDataKey + AES-GCM.
+
+        Works with both symmetric keys (using GenerateDataKey) and
+        asymmetric keys (using direct encryption of random key).
 
         Args:
             plaintext: Data to encrypt
@@ -169,8 +261,16 @@ class EnvelopeEncryption:
         import os
 
         try:
-            # Generate random data key and nonce
-            data_key = os.urandom(32)  # AES-256
+            is_symmetric = self.kms_client.is_symmetric_key()
+
+            if is_symmetric:
+                # Use GenerateDataKey for symmetric keys
+                data_key, encrypted_key = self.kms_client.generate_data_key("AES_256")
+            else:
+                # Generate random key and encrypt with asymmetric key
+                data_key = os.urandom(32)  # AES-256
+                encrypted_key = self.kms_client.encrypt(data_key)
+
             nonce = os.urandom(12)  # GCM nonce
 
             # Prepare AAD (Additional Authenticated Data)
@@ -179,9 +279,6 @@ class EnvelopeEncryption:
             # Encrypt data with AES-GCM
             aesgcm = AESGCM(data_key)
             encrypted_data = aesgcm.encrypt(nonce, plaintext, aad)
-
-            # Encrypt the data key with KMS asymmetric key
-            encrypted_key = self.kms_client.encrypt(data_key)
 
             # Package format:
             # [MAGIC(8)] [KEY_LEN(4)] [ENCRYPTED_KEY] [NONCE(12)] [AAD_LEN(4)] [AAD] [ENCRYPTED_DATA]
@@ -196,11 +293,11 @@ class EnvelopeEncryption:
             return bytes(result)
 
         except Exception as e:
-            raise EnvelopeEncryptionError(f"Asymmetric envelope encryption failed: {e}")
+            raise EnvelopeEncryptionError(f"Custom envelope encryption failed: {e}")
 
-    def decrypt_asymmetric(self, ciphertext: bytes) -> bytes:
+    def decrypt_custom(self, ciphertext: bytes) -> bytes:
         """
-        Decrypt envelope encrypted data with an asymmetric KMS key.
+        Decrypt custom envelope encrypted data.
 
         Args:
             ciphertext: Envelope encrypted data
@@ -246,13 +343,42 @@ class EnvelopeEncryption:
         except EnvelopeEncryptionError:
             raise
         except Exception as e:
-            raise EnvelopeEncryptionError(f"Asymmetric envelope decryption failed: {e}")
+            raise EnvelopeEncryptionError(f"Custom envelope decryption failed: {e}")
+
+    def encrypt_asymmetric(self, plaintext: bytes, context: Optional[dict] = None) -> bytes:
+        """
+        Encrypt data using envelope encryption with an asymmetric KMS key.
+
+        Since AWS Encryption SDK doesn't support asymmetric keys directly,
+        we use custom envelope encryption.
+
+        Args:
+            plaintext: Data to encrypt
+            context: Optional context (stored as additional authenticated data)
+
+        Returns:
+            Envelope encrypted ciphertext
+        """
+        return self.encrypt_custom(plaintext, context)
+
+    def decrypt_asymmetric(self, ciphertext: bytes) -> bytes:
+        """
+        Decrypt envelope encrypted data with an asymmetric KMS key.
+
+        Args:
+            ciphertext: Envelope encrypted data
+
+        Returns:
+            Decrypted plaintext
+        """
+        return self.decrypt_custom(ciphertext)
 
     def encrypt(self, plaintext: bytes, context: Optional[dict] = None) -> bytes:
         """
         Encrypt data using envelope encryption.
 
-        Automatically selects the appropriate method based on key type.
+        Automatically selects the appropriate method based on key type
+        and available libraries.
 
         Args:
             plaintext: Data to encrypt
@@ -278,10 +404,19 @@ class EnvelopeEncryption:
         Returns:
             Decrypted plaintext
         """
-        if self.kms_client.is_symmetric_key():
-            return self.decrypt_symmetric(ciphertext)
+        # Try custom format first (works for both symmetric and asymmetric)
+        # The custom format and SDK format both start with ENVELOPE_MAGIC
+        # but have different internal structures
+
+        if self.kms_client.is_symmetric_key() and _check_mpl_available():
+            # Try SDK decryption first for symmetric keys
+            try:
+                return self.decrypt_with_sdk(ciphertext)
+            except EnvelopeEncryptionError:
+                # Fall back to custom decryption
+                return self.decrypt_custom(ciphertext)
         else:
-            return self.decrypt_asymmetric(ciphertext)
+            return self.decrypt_custom(ciphertext)
 
     def is_envelope_encrypted(self, data: bytes) -> bool:
         """
